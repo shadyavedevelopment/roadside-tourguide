@@ -1395,7 +1395,13 @@
       || address.borough || address.city_district || address.suburb || address.hamlet || '';
     const neighborhood = address.city && [address.neighbourhood, address.suburb, address.city_district, address.borough]
       .find(name => name && name.toLowerCase() !== municipality.toLowerCase());
-    return { municipality, neighborhood: neighborhood || '' };
+    return { municipality, neighborhood: neighborhood || '', region: address.state || '' };
+  }
+
+  function streetAddressOnly(value) {
+    const line = typeof value === 'string' ? value.trim() : '';
+    const match = line.match(/^(\d+[a-z]?(?:[-–]\d+[a-z]?)?\s+[^,;\n]+?\s(?:street|st|avenue|ave|boulevard|blvd|road|rd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter|parkway|pkwy|circle|cir|trail|trl|highway|hwy|square|sq|walk)(?:\.?\s+(?:NE|NW|SE|SW)\b)?)(?=\.|\s|,|;|$)/i);
+    return match && match[1].length <= 100 ? match[1] : '';
   }
 
   async function getSiteAddress(pageId) {
@@ -1413,8 +1419,8 @@
       const addresses = new Set((preferred.length ? preferred : claims)
         .map(claim => claim.mainsnak?.datavalue?.value)
         .filter(value => /^en(?:-|$)/i.test(value?.language || ''))
-        .map(value => value.text?.split(',')[0].trim())
-        .filter(address => address && address.length <= 100 && /\d/.test(address)));
+        .map(value => streetAddressOnly(value.text))
+        .filter(Boolean));
       return addresses.size === 1 ? [...addresses][0] : '';
     } catch {
       return '';
@@ -1454,6 +1460,58 @@
         - scoreLandmark({ title: a.title, extract: a.extract }, 10000))[0] || null;
   }
 
+  async function researchAreaStory(municipality, neighborhood, region) {
+    const url = window.ROADSIDETOUR_API_URL;
+    const accessCode = accessCodeInput.value.trim();
+    if (!url || !accessCode) return null;
+
+    try {
+      log('Searching the web for a sourced local-area story...');
+      const response = await fetchTourResource(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Tourguide-Access-Code': accessCode },
+        body: JSON.stringify({
+          action: 'area_research',
+          municipality,
+          neighborhood,
+          region,
+          selectedCategories: [...getSelectedSiteCategories()].map(category => SITE_CATEGORY_LABELS[category]).filter(Boolean)
+        })
+      }, 15000);
+      if (!response.ok) throw new Error(`Tour service error (${response.status})`);
+      const { story } = await response.json();
+      if (!story?.narration || !Array.isArray(story.sources)
+        || !story.sources.length || story.sources.some(source => heardAreaStories.has(source))) return null;
+      return story;
+    } catch (err) {
+      log(`Web story unavailable (${err.message}).`);
+      return null;
+    }
+  }
+
+  async function findWikipediaAreaSite(coords) {
+    const selectedCategories = getSelectedSiteCategories();
+    const geoUrl = `https://en.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${coords.latitude}|${coords.longitude}&gsradius=10000&gslimit=30&format=json&origin=*`;
+    const geoResponse = await fetch(geoUrl);
+    if (!geoResponse.ok) throw new Error(`Nearby story lookup failed (${geoResponse.status})`);
+    const nearby = (await geoResponse.json())?.query?.geosearch || [];
+    const siteCandidates = nearby.filter(page => !heardAreaStories.has(page.pageid) && !isGenericPlace(page.title));
+    const sitePages = await getWikipediaExtracts(siteCandidates.slice(0, 25).map(page => page.pageid));
+    return siteCandidates.map(page => {
+      const extract = sitePages[page.pageid]?.extract || '';
+      const distanceMeters = haversineMeters(coords.latitude, coords.longitude, page.lat, page.lon);
+      const sourceSignificance = scoreLandmark({ title: page.title, extract }, 10000);
+      const score = scoreLandmark({ title: page.title, extract, dist: distanceMeters }, 10000);
+      return { ...page, extract, distanceMeters, score, sourceSignificance };
+    }).filter(page => page.extract.length >= 220
+      && !isGenericPlace(page.title, page.extract)
+      && (selectedCategories.size === 0 || matchesSelectedSiteCategories(page.title, page.extract))
+      && page.sourceSignificance >= 8
+      && page.score >= 18)
+      .sort((a, b) => b.score - a.score || a.distanceMeters - b.distanceMeters)[0];
+
+  }
+
   async function playAreaHistoryFallback(coords) {
     const now = Date.now();
     if (!areaStoriesInput.checked || !navigator.onLine
@@ -1462,33 +1520,45 @@
     lastAreaStoryAttemptAt = now;
 
     try {
-      const { municipality, neighborhood } = await getTravelArea(coords);
+      const { municipality, neighborhood, region } = await getTravelArea(coords);
       if (!municipality) {
         log('Area story skipped: could not identify the current municipality.');
         return;
       }
 
-      const selectedCategories = getSelectedSiteCategories();
-      const geoUrl = `https://en.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${coords.latitude}|${coords.longitude}&gsradius=10000&gslimit=30&format=json&origin=*`;
-      const geoResponse = await fetch(geoUrl);
-      if (!geoResponse.ok) throw new Error(`Nearby story lookup failed (${geoResponse.status})`);
-      const nearby = (await geoResponse.json())?.query?.geosearch || [];
-      const siteCandidates = nearby.filter(page => !heardAreaStories.has(page.pageid) && !isGenericPlace(page.title));
-      const sitePages = await getWikipediaExtracts(siteCandidates.slice(0, 25).map(page => page.pageid));
-      const areaSite = siteCandidates.map(page => {
-        const extract = sitePages[page.pageid]?.extract || '';
-        const distanceMeters = haversineMeters(coords.latitude, coords.longitude, page.lat, page.lon);
-        const sourceSignificance = scoreLandmark({ title: page.title, extract }, 10000);
-        const score = scoreLandmark({ title: page.title, extract, dist: distanceMeters }, 10000);
-        return { ...page, extract, distanceMeters, score, sourceSignificance };
-      }).filter(page => page.extract.length >= 220
-        && !isGenericPlace(page.title, page.extract)
-        && (selectedCategories.size === 0 || matchesSelectedSiteCategories(page.title, page.extract))
-        && page.sourceSignificance >= 8
-        && page.score >= 18)
-        .sort((a, b) => b.score - a.score || a.distanceMeters - b.distanceMeters)[0];
-
-      const municipalityPage = areaSite ? null : await getMunicipalityArticle(municipality);
+      const areaSite = await findWikipediaAreaSite(coords).catch(err => {
+        log(`Wikipedia area-site lookup unavailable (${err.message}).`);
+        return null;
+      });
+      const municipalityPage = areaSite ? null : await getMunicipalityArticle(municipality).catch(() => null);
+      const webStory = !areaSite && (!municipalityPage || (neighborhood && municipalityPage.title === municipality))
+        ? await researchAreaStory(municipality, neighborhood, region)
+        : null;
+      if (webStory) {
+        const travelArea = neighborhood ? `the ${neighborhood} neighborhood of ${municipality}` : municipality;
+        const title = `Around ${travelArea}`;
+        const script = `We're currently traveling through ${travelArea}. ${webStory.narration}`;
+        document.getElementById('poiTitle').textContent = title;
+        const meta = document.getElementById('poiMeta');
+        meta.textContent = 'Local-area story • ';
+        webStory.sources.forEach((source, index) => {
+          if (!/^https:\/\//i.test(source)) return;
+          const link = document.createElement('a');
+          link.href = source;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = `Source ${index + 1}`;
+          if (index) meta.append(' • ');
+          meta.append(link);
+          heardAreaStories.add(source);
+        });
+        document.getElementById('poiScript').textContent = script;
+        updateMediaSession(title, script);
+        lastNarrationAt = Date.now();
+        log(`Playing a sourced web story for ${travelArea}.`);
+        await speakText(script);
+        return;
+      }
       const story = areaSite || municipalityPage;
       if (!story || !story.extract) {
         log(`No well-documented, unheard area story found for ${municipality}.`);
@@ -1741,18 +1811,22 @@
     const siteName = siteAddress ? `${title}, at ${siteAddress}` : title;
     const fallback = () => {
       const summary = cleanWikiSummary(wikiExtract);
-      if (contextType === 'municipality' && travelArea) return `We're currently traveling through ${travelArea}. ${summary}`;
+      const facts = siteAddress
+        ? (summary.match(/[^.!?]+(?:[.!?]+|$)/g) || [])
+          .filter(sentence => !sentence.toLowerCase().includes(siteAddress.toLowerCase())).join('').trim()
+        : summary;
+      if (contextType === 'municipality' && travelArea) return `We're currently traveling through ${travelArea}. ${facts}`;
       if (contextType === 'area_site' && travelArea) {
         const distanceLead = Number.isFinite(distanceMeters)
           ? (distanceMeters <= 800 ? 'a few blocks away' : `${formatDistance(distanceMeters)} away`)
           : 'nearby';
-        return `We're currently traveling through ${travelArea}. ${distanceLead.charAt(0).toUpperCase() + distanceLead.slice(1)} is ${siteName}. ${summary}`;
+        return `We're currently traveling through ${travelArea}. ${distanceLead.charAt(0).toUpperCase() + distanceLead.slice(1)} is ${siteName}. ${facts}`;
       }
-      return `${capDir} is ${siteName}. ${summary}`;
+      return `${capDir} is ${siteName}. ${facts}`;
     };
     const locationGuidance = [
       neighborhood && `Open by saying the listener is traveling through ${travelArea}.`,
-      siteAddress && `When introducing the site, use this exact sourced street address: ${siteAddress}.`
+      siteAddress && `Say this address once, using only this street number and name: ${siteAddress}. No city, state, or ZIP in the address.`
     ].filter(Boolean).join(' ');
     const selectedCategories = [...getSelectedSiteCategories()]
       .map(category => SITE_CATEGORY_LABELS[category])
@@ -1795,7 +1869,10 @@
         throw new Error('Tour service returned no narration.');
       }
       const narration = data.narration.trim();
-      if ([neighborhood && travelArea, siteAddress].some(detail => detail && !narration.toLowerCase().includes(detail.toLowerCase()))) {
+      const spoken = narration.toLowerCase();
+      const addressParts = siteAddress ? spoken.split(siteAddress.toLowerCase()) : [];
+      if ((neighborhood && !spoken.includes(travelArea.toLowerCase()))
+        || (siteAddress && (addressParts.length !== 2 || !/^(?:[.!?](?:\s|$)|$)/.test(addressParts[1])))) {
         return fallback();
       }
       log('OpenAI narration received.');

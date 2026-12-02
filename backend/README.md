@@ -1,6 +1,6 @@
 # Roadside Tourguide Lambda backend
 
-This function keeps the OpenAI API key on AWS and offers two operations: concise landmark narration and speech audio. It uses Node.js built-in `fetch`; no npm packages are needed.
+This function keeps the OpenAI API key on AWS and offers landmark narration, cited local-area web research, and speech audio. It uses Node.js built-in `fetch`; no npm packages are needed.
 
 ## Create the Lambda
 
