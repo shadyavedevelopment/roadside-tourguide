@@ -646,7 +646,7 @@
       preview.textContent = 'Hear story';
       preview.addEventListener('click', async () => {
         try {
-          const script = await generateNarrationScript(stop.title, 0, 'at this stop', stop.extract, 'If the source is brief, avoid inventing history or details; introduce this as a visitor attraction.');
+          const script = await generateNarrationScript(stop.title, 0, 'at this stop', stop.extract, 'If the source is brief, avoid inventing history or details; introduce this as a visitor attraction.', { sitePageId: stop.pageid });
           document.getElementById('poiTitle').textContent = stop.title;
           document.getElementById('poiScript').textContent = script;
           await speakText(script);
@@ -1040,7 +1040,7 @@
         relativeDir = getRelativeDirection(lastPosition.coords, target.lat, target.lon);
       }
 
-      const script = await generateNarrationScript(target.title, distanceMeters, relativeDir, target.extract);
+      const script = await generateNarrationScript(target.title, distanceMeters, relativeDir, target.extract, '', { sitePageId: target.pageid });
 
       const capDir = relativeDir.charAt(0).toUpperCase() + relativeDir.slice(1);
       const distLabel = distanceMeters !== null ? `${formatDistance(distanceMeters)} away • ` : '';
@@ -1384,28 +1384,41 @@
   const AREA_STORY_RETRY_MS = 60000;
   let lastNarrationAt = 0;
   let lastAreaStoryAttemptAt = 0;
-  let lastMunicipalityLookup = null;
   const heardAreaStories = new Set();
 
-  async function getMunicipalityName(coords) {
-    const now = Date.now();
-    if (lastMunicipalityLookup
-      && now - lastMunicipalityLookup.time < 60000
-      && haversineMeters(coords.latitude, coords.longitude, lastMunicipalityLookup.lat, lastMunicipalityLookup.lon) < 1000) {
-      return lastMunicipalityLookup.name;
-    }
-
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&addressdetails=1&lat=${coords.latitude}&lon=${coords.longitude}`;
-    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  async function getTravelArea(coords) {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&addressdetails=1&accept-language=en&lat=${coords.latitude}&lon=${coords.longitude}`;
+    const response = await fetchTourResource(url, { headers: { Accept: 'application/json' } });
     if (!response.ok) throw new Error(`Place lookup failed (${response.status})`);
-    const result = await response.json();
-    const address = result.address || {};
-    const name = address.city || address.town || address.village || address.municipality
+    const { address = {} } = await response.json();
+    const municipality = address.city || address.town || address.village || address.municipality
       || address.borough || address.city_district || address.suburb || address.hamlet || '';
-    if (!name) return '';
+    const neighborhood = address.city && [address.neighbourhood, address.suburb, address.city_district, address.borough]
+      .find(name => name && name.toLowerCase() !== municipality.toLowerCase());
+    return { municipality, neighborhood: neighborhood || '' };
+  }
 
-    lastMunicipalityLookup = { name, lat: coords.latitude, lon: coords.longitude, time: now };
-    return name;
+  async function getSiteAddress(pageId) {
+    if (!navigator.onLine || !Number.isInteger(Number(pageId)) || Number(pageId) <= 0) return '';
+    try {
+      const wiki = await fetchTourResource(`https://en.wikipedia.org/w/api.php?action=query&prop=pageprops&ppprop=wikibase_item&pageids=${Number(pageId)}&format=json&origin=*`, {}, 2500);
+      if (!wiki.ok) return '';
+      const item = (await wiki.json()).query?.pages?.[pageId]?.pageprops?.wikibase_item;
+      if (!/^Q[1-9]\d*$/.test(item)) return '';
+      const response = await fetchTourResource(`https://www.wikidata.org/w/api.php?action=wbgetclaims&entity=${item}&property=P6375&format=json&origin=*`, {}, 2500);
+      if (!response.ok) return '';
+      const claims = ((await response.json()).claims?.P6375 || [])
+        .filter(claim => claim.rank !== 'deprecated' && !claim.qualifiers?.P582);
+      const preferred = claims.filter(claim => claim.rank === 'preferred');
+      const addresses = new Set((preferred.length ? preferred : claims)
+        .map(claim => claim.mainsnak?.datavalue?.value)
+        .filter(value => /^en(?:-|$)/i.test(value?.language || ''))
+        .map(value => value.text?.split(',')[0].trim())
+        .filter(address => address && address.length <= 100 && /\d/.test(address)));
+      return addresses.size === 1 ? [...addresses][0] : '';
+    } catch {
+      return '';
+    }
   }
 
   async function getWikipediaExtracts(pageIds) {
@@ -1449,7 +1462,7 @@
     lastAreaStoryAttemptAt = now;
 
     try {
-      const municipality = await getMunicipalityName(coords);
+      const { municipality, neighborhood } = await getTravelArea(coords);
       if (!municipality) {
         log('Area story skipped: could not identify the current municipality.');
         return;
@@ -1492,7 +1505,9 @@
         : 'This is a periodic municipality story. Open with “We’re currently traveling through [municipality].” Share one concrete source-backed fact about its history, people, culture, industry, or landscape. Keep it around 30–55 words and do not pad.';
       const script = await generateNarrationScript(story.title, distanceMeters, relativeDir, story.extract, storyPacing, {
         contextType,
-        areaName: municipality
+        areaName: municipality,
+        neighborhood,
+        sitePageId: areaSite?.pageid
       });
       document.getElementById('poiTitle').textContent = areaSite ? `Near ${municipality}: ${story.title}` : `Around ${municipality}`;
       document.getElementById('poiMeta').textContent = areaSite
@@ -1676,7 +1691,7 @@
       const storyPacing = candidates.length >= 4
         ? 'Several potential sites are within range, so keep this story compact and leave room for the next one.'
         : 'Few other sites appear to be nearby; a little more context is welcome only if the source has genuinely worthwhile facts.';
-      const script = await generateNarrationScript(target.title, distanceMeters, relativeDir, extract, storyPacing + ' Emphasize documented events, notable people, and source-supported folklore. Never invent visits, legends, or anecdotes.');
+      const script = await generateNarrationScript(target.title, distanceMeters, relativeDir, extract, storyPacing + ' Emphasize documented events, notable people, and source-supported folklore. Never invent visits, legends, or anecdotes.', { sitePageId: target.pageid });
 
       const capDir = relativeDir.charAt(0).toUpperCase() + relativeDir.slice(1);
       const sourceTag = target.fromCache ? 'Offline Route Cache' : 'Live Wikipedia';
@@ -1720,6 +1735,25 @@
     const capDir = relativeDir.charAt(0).toUpperCase() + relativeDir.slice(1);
     const contextType = storyContext.contextType || 'nearby_site';
     const areaName = typeof storyContext.areaName === 'string' ? storyContext.areaName.trim() : '';
+    const neighborhood = storyContext.neighborhood || '';
+    const travelArea = neighborhood ? `the ${neighborhood} neighborhood of ${areaName}` : areaName;
+    const siteAddress = await getSiteAddress(storyContext.sitePageId);
+    const siteName = siteAddress ? `${title}, at ${siteAddress}` : title;
+    const fallback = () => {
+      const summary = cleanWikiSummary(wikiExtract);
+      if (contextType === 'municipality' && travelArea) return `We're currently traveling through ${travelArea}. ${summary}`;
+      if (contextType === 'area_site' && travelArea) {
+        const distanceLead = Number.isFinite(distanceMeters)
+          ? (distanceMeters <= 800 ? 'a few blocks away' : `${formatDistance(distanceMeters)} away`)
+          : 'nearby';
+        return `We're currently traveling through ${travelArea}. ${distanceLead.charAt(0).toUpperCase() + distanceLead.slice(1)} is ${siteName}. ${summary}`;
+      }
+      return `${capDir} is ${siteName}. ${summary}`;
+    };
+    const locationGuidance = [
+      neighborhood && `Open by saying the listener is traveling through ${travelArea}.`,
+      siteAddress && `When introducing the site, use this exact sourced street address: ${siteAddress}.`
+    ].filter(Boolean).join(' ');
     const selectedCategories = [...getSelectedSiteCategories()]
       .map(category => SITE_CATEGORY_LABELS[category])
       .filter(Boolean);
@@ -1731,15 +1765,7 @@
       if (!accessCode) missingRequirements.push('tester access code is missing');
       if (!navigator.onLine) missingRequirements.push('device is offline');
       log(`OpenAI narration skipped (${missingRequirements.join(', ')}); using Wikipedia fallback.`);
-      const summary = cleanWikiSummary(wikiExtract);
-      if (contextType === 'municipality' && areaName) return `We're currently traveling through ${areaName}. ${summary}`;
-      if (contextType === 'area_site' && areaName) {
-        const distanceLead = Number.isFinite(distanceMeters)
-          ? (distanceMeters <= 800 ? 'a few blocks away' : `${formatDistance(distanceMeters)} away`)
-          : 'nearby';
-        return `As we travel through ${areaName}, ${title} is ${distanceLead}. ${summary}`;
-      }
-      return `${capDir} is ${title}. ${summary}`;
+      return fallback();
     }
 
     try {
@@ -1756,7 +1782,7 @@
           distanceMeters,
           relativeDir,
           selectedCategories,
-          storyPacing,
+          storyPacing: [locationGuidance, storyPacing].filter(Boolean).join(' '),
           contextType,
           areaName,
           wikiExtract: wikiExtract.slice(0, 1500)
@@ -1768,12 +1794,15 @@
       if (typeof data.narration !== 'string' || !data.narration.trim()) {
         throw new Error('Tour service returned no narration.');
       }
+      const narration = data.narration.trim();
+      if ([neighborhood && travelArea, siteAddress].some(detail => detail && !narration.toLowerCase().includes(detail.toLowerCase()))) {
+        return fallback();
+      }
       log('OpenAI narration received.');
-      return data.narration.trim();
+      return narration;
     } catch (err) {
       log(`AI script fallback (${err.message})`);
-      const summary = cleanWikiSummary(wikiExtract);
-      return `${capDir} is ${title}. ${summary}`;
+      return fallback();
     }
   }
 

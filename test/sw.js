@@ -1,4 +1,4 @@
-const CACHE_NAME = 'roadside-test-tourguide-v10';
+const CACHE_NAME = 'roadside-test-tourguide-v11';
 const APP_SHELL = [
   './index.html',
   './manifest.json',
